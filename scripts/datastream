@@ -80,13 +80,13 @@ log_time() {
     echo "$LABEL: $(date -u +'%Y%m%d%H%M%S')" >> $DATASTREAM_PROFILING
     # Each _END rides along with the next _START upload; S3_MOVE_END is the final label.
     if [[ ${#S3_OUT} -ge 1 ]] && [[ "$LABEL" != *_END || "$LABEL" == "S3_MOVE_END" ]]; then
-        aws s3 cp $DATASTREAM_PROFILING $S3_OUT/profile.txt
+        aws s3 cp $DATASTREAM_PROFILING $S3_OUT/profile.txt >&3
     fi
 }
 
 log_n_run_steps() {
     echo -e "$@ \n" >> $DATASTREAM_STEPS
-    "$@"
+    "$@" >&3
 }
 
 # Populate TROUTE_ARGS for a datastream container invocation.
@@ -167,10 +167,6 @@ DRYRUN="False"
 DO_TEEHR="False"
 SAVE_NGENRUN=${SAVE_NGENRUN:-False}
 VERBOSE="False"
-PIPE=""
-if [[ $VERBOSE == "True" ]]; then
-    PIPE="> /dev/stdout 2>&1"
-fi
 
 PKL_FILE=""
 DATASTREAM_WEIGHTS=""
@@ -239,6 +235,9 @@ while [ "$#" -gt 0 ]; do
         *) usage;;
     esac
 done
+
+# fd 3 receives each step's stdout: the console with -V True, otherwise dropped
+if [[ $VERBOSE == "True" ]]; then exec 3>&1; else exec 3>/dev/null; fi
 
 echo "Running datastream with max ${NPROCS} processes"
 
@@ -600,12 +599,12 @@ else
         echo "COMMAND: docker run --rm -v "$DATA_DIR:"$DOCKER_MOUNT"" \
             -u $(id -u):$(id -g) \
             -w "$DOCKER_RESOURCES" $DOCKER_TAG \
-            python3 "$DOCKER_FP"processor.py "$DOCKER_META"/conf_fp.json" $PIPE
+            python3 "$DOCKER_FP"processor.py "$DOCKER_META"/conf_fp.json"
     else
         log_n_run_steps docker run --rm -v "$DATA_DIR:"$DOCKER_MOUNT"" \
             -u $(id -u):$(id -g) \
             -w "$DOCKER_RESOURCES" $DOCKER_TAG \
-            python3 "$DOCKER_FP"processor.py "$DOCKER_META"/conf_fp.json $PIPE
+            python3 "$DOCKER_FP"processor.py "$DOCKER_META"/conf_fp.json
         FP_HASH=$(docker inspect --format='{{json .Id}}' $(docker image ls $DOCKER_TAG --format "{{.ID}}") | tr -d '"')
         # mv $DATASTREAM_RESOURCES/profile_fp.txt $DATASTREAM_META
         log_time "FORCINGPROCESSOR_END"
@@ -678,9 +677,9 @@ log_time "NGEN_START"
 echo "Running NextGen in AUTO MODE from CIROH-UA/NGIAB-CloudInfra"
 if [ "$DRYRUN" == "True" ]; then
     echo "DRYRUN - NEXTGEN EXECUTION SKIPPED"
-    echo "COMMAND: docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $NIGAB_TAG "$DOCKER_MOUNT" auto $NPROCS" local $PIPE
+    echo "COMMAND: docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $NIGAB_TAG "$DOCKER_MOUNT" auto $NPROCS" local
 else
-    log_n_run_steps docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $NIGAB_TAG "$DOCKER_MOUNT" auto $NPROCS local $PIPE
+    log_n_run_steps docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $NIGAB_TAG "$DOCKER_MOUNT" auto $NPROCS local
     NGIAB_HASH=$(docker inspect --format='{{json .Id}}' $(docker image ls $NIGAB_TAG --format "{{.ID}}") | tr -d '"')
 
     PARTITION_FILES=$(find "$NGEN_RUN" -type f -name "*partitions*")
@@ -734,7 +733,7 @@ TAR_NAME="ngen-run.tar.gz"
 NGENRUN_TAR="${DATA_DIR%/}/$TAR_NAME"
 if [ "$SAVE_NGENRUN" == "True" ] && [ -n "$S3_BUCKET" ]; then
     log_time "TAR_START"
-    log_n_run_steps tar -cf - -C "$(dirname "$NGEN_RUN")" "$(basename "$NGEN_RUN")" | pigz > "$NGENRUN_TAR"
+    tar -cf - -C "$(dirname "$NGEN_RUN")" "$(basename "$NGEN_RUN")" | pigz > "$NGENRUN_TAR"
     log_time "TAR_END"
 fi
 
@@ -770,12 +769,12 @@ if [ -n "$S3_BUCKET" ]; then
 
     echo "Writing data to S3" $S3_OUT $S3_BUCKET $S3_PREFIX
     if [ "$SAVE_NGENRUN" == "True" ]; then
-        aws s3 cp $NGENRUN_TAR "s3://$S3_BUCKET/${S3_PREFIX%/}/$TAR_NAME"
+        aws s3 cp $NGENRUN_TAR "s3://$S3_BUCKET/${S3_PREFIX%/}/$TAR_NAME" >&3
     fi
-    aws s3 cp $DATA_DIR/merkdir.file "s3://$S3_BUCKET/${S3_PREFIX%/}/merkdir.file"
-    aws s3 sync $DATASTREAM_META "s3://$S3_BUCKET/${S3_PREFIX%/}/datastream-metadata"
+    aws s3 cp $DATA_DIR/merkdir.file "s3://$S3_BUCKET/${S3_PREFIX%/}/merkdir.file" >&3
+    aws s3 sync $DATASTREAM_META "s3://$S3_BUCKET/${S3_PREFIX%/}/datastream-metadata" >&3
     if [ ${NTROUTE} -gt 0 ]; then
-        aws s3 sync $TROUTE_TMP "s3://$S3_BUCKET/${S3_PREFIX%/}/ngen-run/outputs/troute/"
+        aws s3 sync $TROUTE_TMP "s3://$S3_BUCKET/${S3_PREFIX%/}/ngen-run/outputs/troute/" >&3
         rm -rf $TROUTE_TMP
     fi
 
