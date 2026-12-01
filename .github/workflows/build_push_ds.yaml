@@ -124,6 +124,9 @@ jobs:
   build-test-push-docker-x86:
     needs: [detect-changes]
     runs-on: ubuntu-latest
+    # Docker 29 containerd store keeps attestations, pushing an index instead of a plain image
+    env:
+      BUILDX_NO_DEFAULT_ATTESTATIONS: "1"
     steps:
     - name: Checkout code
       uses: actions/checkout@v4
