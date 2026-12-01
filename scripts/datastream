@@ -133,6 +133,7 @@ usage() {
     echo "  -F, --NGEN_FORCINGS       <Path to ngen forcings directory, tarball, or netcdf> "
     echo "  -t, --TROUTE_RESTART      <Path to t-route restart file> "
     echo "  -w, --TROUTE_CROSSWALK    <Path to t-route restart crosswalk file>"
+    echo "  -b, --BOUNDARY_INFLOW     <Path to boundary inflow csv (time,nex_id,q) for VPU inlets>"
     echo "  -S, --S3_BUCKET           <s3 bucket to write output to>  "
     echo "  -o, --S3_PREFIX           <File prefix within s3 bucket> "
     echo "  -n, --NPROCS              <Process limit> "
@@ -159,6 +160,7 @@ NWM_FORCINGS_DIR=""
 NGEN_FORCINGS=""
 TROUTE_RESTART=""
 TROUTE_CROSSWALK=""
+BOUNDARY_INFLOW=""
 NGEN_BMI_CONFS=""
 S3_BUCKET=""
 S3_PREFIX=""
@@ -228,6 +230,7 @@ while [ "$#" -gt 0 ]; do
         -F|--NGEN_FORCINGS) NGEN_FORCINGS="$2"; shift 2;;
         -t|--TROUTE_RESTART) TROUTE_RESTART="$2"; shift 2;;
         -w|--TROUTE_CROSSWALK) TROUTE_CROSSWALK="$2"; shift 2;;
+        -b|--BOUNDARY_INFLOW) BOUNDARY_INFLOW="$2"; shift 2;;
         -N|--NGEN_BMI_CONFS) NGEN_BMI_CONFS="$2"; shift 2;;
         -S|--S3_BUCKET) S3_BUCKET="$2"; shift 2;;
         -o|--S3_PREFIX) S3_PREFIX="$2"; shift 2;;
@@ -307,6 +310,7 @@ NGENRUN_OUTPUT_PARQUET="${NGEN_RUN%/}/outputs/parquet"
 NGENRUN_OUTPUT_TROUTE="${NGEN_RUN%/}/outputs/troute"
 NGENRUN_RESTART="${NGEN_RUN%/}/restart"
 NGENRUN_LAKEOUT="${NGEN_RUN%/}/lakeout"
+NGENRUN_BOUNDARY="${NGEN_RUN%/}/boundary"
 mkdir -p $NGENRUN_CONFIG
 mkdir -p $NGENRUN_CONFIG_CAT_CONFIG
 mkdir -p $NGENRUN_FORCINGS
@@ -364,6 +368,10 @@ fi
 if [[ "$TROUTE_RESTART" == *"DAILY"* ]]; then
     TROUTE_RESTART="${TROUTE_RESTART//DAILY/$run_date}"
     echo "Updated TROUTE_RESTART: $TROUTE_RESTART"
+fi
+if [[ "$BOUNDARY_INFLOW" == *"DAILY"* ]]; then
+    BOUNDARY_INFLOW="${BOUNDARY_INFLOW//DAILY/$run_date}"
+    echo "Updated BOUNDARY_INFLOW: $BOUNDARY_INFLOW"
 fi
 if [ -n "$TROUTE_RESTART" ] && [ -z "$TROUTE_CROSSWALK" ]; then
     echo "WARNING: t-route restarts require -w/--TROUTE_CROSSWALK, ignoring -t/--TROUTE_RESTART"
@@ -483,6 +491,15 @@ GEOPACKAGE_NGENRUN=$NGENRUN_CONFIG/$GEO_BASE
 cp $GEOPACKAGE_RESOURCES $GEOPACKAGE_NGENRUN
 if [ -n "$FORCINGS_RESOURCES" ]; then
     cp -r $FORCINGS_RESOURCES "$NGENRUN_FORCINGS"/
+fi
+if [ -n "$BOUNDARY_INFLOW" ]; then
+    mkdir -p "$NGENRUN_BOUNDARY"
+    BOUNDARY_BASE=$(basename "$BOUNDARY_INFLOW")
+    get_file "$BOUNDARY_INFLOW" "$NGENRUN_BOUNDARY/$BOUNDARY_BASE"
+    if [ ! -s "$NGENRUN_BOUNDARY/$BOUNDARY_BASE" ]; then
+        echo "ERROR: boundary inflow $BOUNDARY_INFLOW not found"
+        exit 1
+    fi
 fi
 if [ -n "$TROUTE_RESTART" ]; then
     cp "$DATASTREAM_RESOURCES_RESTART$RESTART_BASE" "$DATASTREAM_RESOURCES_RESTART$CROSSWALK_BASE" "$NGENRUN_RESTART"/
@@ -680,7 +697,27 @@ if [ "$DRYRUN" == "True" ]; then
     echo "DRYRUN - NEXTGEN EXECUTION SKIPPED"
     echo "COMMAND: docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $NIGAB_TAG "$DOCKER_MOUNT" auto $NPROCS" local $PIPE
 else
+    INJECTOR=$DOCKER_PY"inject_boundary_inflow.py"
+    DOCKER_TAG="awiciroh/datastream:$DS_TAG"
+    REALIZATION_BAK=$DOCKER_MOUNT/realization_routing.json.bak
+    if [ -n "$BOUNDARY_INFLOW" ]; then
+        # ngen runs without routing so boundary inflow can be added before t-route
+        log_n_run_steps docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $DOCKER_TAG \
+            python3 $INJECTOR strip-routing --realization $DOCKER_MOUNT/config/realization.json --backup $REALIZATION_BAK
+    fi
     log_n_run_steps docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $NIGAB_TAG "$DOCKER_MOUNT" auto $NPROCS local $PIPE
+    if [ -n "$BOUNDARY_INFLOW" ]; then
+        log_time "BOUNDARY_INJECT_START"
+        log_n_run_steps docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $DOCKER_TAG \
+            python3 $INJECTOR inject --nexus_dir $DOCKER_MOUNT/outputs/ngen --inflow $DOCKER_MOUNT/boundary/$BOUNDARY_BASE
+        log_n_run_steps docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) $DOCKER_TAG \
+            python3 $INJECTOR restore-routing --realization $DOCKER_MOUNT/config/realization.json --backup $REALIZATION_BAK
+        log_time "BOUNDARY_INJECT_END"
+        log_time "TROUTE_START"
+        log_n_run_steps docker run --rm -v "$NGEN_RUN":"$DOCKER_MOUNT" -u $(id -u):$(id -g) -w "$DOCKER_MOUNT" \
+            --entrypoint /ngen/.venv/bin/python3 $NIGAB_TAG -m nwm_routing -V4 -f config/troute.yaml $PIPE
+        log_time "TROUTE_END"
+    fi
     NGIAB_HASH=$(docker inspect --format='{{json .Id}}' $(docker image ls $NIGAB_TAG --format "{{.ID}}") | tr -d '"')
 
     PARTITION_FILES=$(find "$NGEN_RUN" -type f -name "*partitions*")
