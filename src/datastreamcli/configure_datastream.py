@@ -1,4 +1,4 @@
-import argparse, json, os, copy, re
+import argparse, json, os, copy, re, sqlite3
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 import platform
@@ -19,6 +19,24 @@ NWMURL_RUN_INPUT_MAPPING = {
     "ANALYSIS_ASSIM_NO_DA": 10,
     "SHORT_RANGE_NO_DA": 11,
 }
+
+# forcing sources the preprocessor can serve, mapped to its --source value
+PREPROCESSOR_SOURCES = {"NWM_RETRO_V3": "nwm", "AORC": "aorc"}
+# sources forcingprocessor cannot serve
+PREPROCESSOR_ONLY_SOURCES = {"AORC"}
+# auto cost models, fit to NWM_RETRO_V3 runs on 8-32 vCPU EC2 hosts (#115); seconds
+FP_FIXED_S = 17.0  # startup and write
+FP_STEP_FLOOR_S = 0.07  # per-step download floor once cores stop helping
+FP_STEP_CORE_S = 1.45  # core-seconds per step for any domain
+FP_STEP_CORE_CAT_S = 1.1e-4  # extra core-seconds per step per catchment
+FP_WEIGHTS_CAT_S = 0.0115  # single-threaded weight calc per catchment, gpkg without forcing-weights
+PP_FIXED_S = 22.0  # startup, zarr open, write
+PP_CAT_S = 1.0e-3  # bbox clip per catchment
+PP_CAT_CORE_S = 0.02  # core-seconds per catchment for exactextract weights
+PP_CATSTEP_CORE_S = 4.5e-5  # core-seconds per catchment-step of zonal stats
+# beyond this many catchment-steps the preprocessor's zarr pull slowed 15x (VPU_09 x 2160 h took 25 min)
+PP_MAX_CATSTEPS = 6.1e6
+FORCING_PROCESSOR_OPTIONS = ("auto", "forcingprocessor", "preprocessor")
 
 NWMURL_NUM_HRS_MAPPING = {
     "SHORT_RANGE": 18,
@@ -69,6 +87,7 @@ def config_class2dict(args):
             "ngen_bmi_confs": args.ngen_bmi_confs,
             "realization": args.realization_provided,  # this makes sure the realization in the output is the one the user provided directly
             "forcing_source": args.forcing_source,
+            "forcing_processor": args.forcing_processor,
             "ngen_forcings": args.forcings,
             "troute_restart": args.troute_restart,
             "troute_crosswalk": args.troute_crosswalk,
@@ -387,9 +406,126 @@ def create_conf_fp(args, start_real):
     return fp_conf
 
 
+def n_hourly_steps(start_real, end_real):
+    fmt = "%Y-%m-%d %H:%M:%S"
+    dt = datetime.strptime(end_real, fmt) - datetime.strptime(start_real, fmt)
+    return int(dt.total_seconds() // 3600) + 1
+
+
+def gpkg_catchments(gpkg):
+    """
+    Count divides and check for a forcing-weights layer.
+
+    Returns (ncat, has_weights), or (None, False) if the geopackage can't be read.
+    """
+    try:
+        with sqlite3.connect(f"file:{gpkg}?mode=ro", uri=True) as con:
+            ncat = con.execute("select count(*) from divides").fetchone()[0]
+            has_weights = (
+                con.execute(
+                    "select count(*) from sqlite_master where name = 'forcing-weights'"
+                ).fetchone()[0]
+                > 0
+            )
+    except sqlite3.Error:
+        return None, False
+    return ncat, has_weights
+
+
+def estimate_forcing_seconds(nts, ncat, fp_cores, pp_cores, fp_has_weights=True):
+    """
+    Estimate wall seconds for (forcingprocessor, preprocessor).
+
+    preprocessor is inf past PP_MAX_CATSTEPS, where it was measured slow and is unmeasured beyond.
+    """
+    fp_step = max(
+        FP_STEP_FLOOR_S, (FP_STEP_CORE_S + FP_STEP_CORE_CAT_S * ncat) / fp_cores
+    )
+    fp = FP_FIXED_S + nts * fp_step
+    if not fp_has_weights:
+        fp += FP_WEIGHTS_CAT_S * ncat
+    if ncat * nts > PP_MAX_CATSTEPS:
+        return fp, float("inf")
+    pp = (
+        PP_FIXED_S
+        + PP_CAT_S * ncat
+        + (PP_CAT_CORE_S * ncat + PP_CATSTEP_CORE_S * ncat * nts) / pp_cores
+    )
+    return fp, pp
+
+
+def choose_forcing_processor(
+    choice,
+    forcing_source,
+    s3_bucket,
+    nts,
+    ncat=None,
+    fp_cores=1,
+    pp_cores=1,
+    fp_has_weights=True,
+):
+    """
+    Pick the tool that builds ngen forcings from remote gridded data.
+
+    choice: "auto", "forcingprocessor", or "preprocessor".
+    A source only one tool serves goes to that tool. Otherwise auto picks the faster tool by
+    estimate_forcing_seconds, or forcingprocessor if ncat is unknown.
+    Returns "forcingprocessor" or "preprocessor". Raises ValueError for an impossible request.
+    """
+    if choice not in FORCING_PROCESSOR_OPTIONS:
+        raise ValueError(
+            f"forcing_processor {choice} not among options {FORCING_PROCESSOR_OPTIONS}"
+        )
+    supported = forcing_source in PREPROCESSOR_SOURCES and len(s3_bucket) == 0
+    pp_only = forcing_source in PREPROCESSOR_ONLY_SOURCES
+    if choice == "forcingprocessor" and pp_only:
+        raise ValueError(
+            f"forcingprocessor does not support forcing source {forcing_source}; use preprocessor"
+        )
+    if choice == "preprocessor" or pp_only:
+        if not supported:
+            raise ValueError(
+                f"preprocessor supports forcing sources {list(PREPROCESSOR_SOURCES)} "
+                f"with local output only, got {forcing_source} (s3_bucket={s3_bucket!r})"
+            )
+        return "preprocessor"
+    if choice == "auto" and supported and ncat:
+        fp, pp = estimate_forcing_seconds(
+            nts, ncat, fp_cores, pp_cores, fp_has_weights
+        )
+        print(
+            f"auto: {nts} steps x {ncat} catchments, est. forcingprocessor {fp:.0f} s "
+            f"on {fp_cores} cores vs preprocessor {pp:.0f} s on {pp_cores} cores"
+        )
+        if pp < fp:
+            return "preprocessor"
+    return "forcingprocessor"
+
+
+def create_conf_pp(args, start_real, end_real):
+    geo_base = args.geopackage.split("/")[-1]
+    return {
+        "gpkg_file": f"{args.docker_mount}/datastream-resources/config/{geo_base}",
+        "start_time": start_real,
+        "end_time": end_real,
+        "source": PREPROCESSOR_SOURCES[args.forcing_source],
+        # same name forcingprocessor writes, so either tool's output is interchangeable
+        "output_file": f"{args.docker_mount}/ngen-run/forcings/{Path(geo_base).stem}_forcings.nc",
+        "work_dir": f"{args.docker_mount}/datastream-resources/preprocessor",
+    }
+
+
 def create_confs(args):
     conf = config_class2dict(args)
     realization = args.realization
+    nwm_forcings_dir = os.path.join(args.resource_path, "nwm-forcings")
+    if args.forcing_processor == "preprocessor" and (
+        len(args.forcings) > 0 or os.path.exists(nwm_forcings_dir)
+    ):
+        raise ValueError(
+            "forcing_processor preprocessor cannot be combined with user-provided forcings"
+        )
+    pp_conf = {}
 
     if args.start_date != "DAILY":
         start_dt = datetime.strptime(args.start_date, "%Y%m%d%H%M")
@@ -402,15 +538,45 @@ def create_confs(args):
         fp_conf = {}
         fp_conf["forcing"] = args.forcings
         _, start_real, end_real, ensemble_member = create_conf_nwm(args)
-    elif os.path.exists(os.path.join(args.resource_path, "nwm-forcings")):
+    elif os.path.exists(nwm_forcings_dir):
         nwm_conf = {}
         fp_conf = create_conf_fp(args, start_real)
     else:
-        nwm_conf, start_real, end_real, ensemble_member = create_conf_nwm(args)
-        fp_conf = create_conf_fp(args, start_real)
+        if args.forcing_source in PREPROCESSOR_ONLY_SOURCES:
+            if args.start_date == "DAILY":
+                raise ValueError(
+                    f"forcing source {args.forcing_source} needs explicit start and end dates"
+                )
+            nwm_conf, ensemble_member = {}, 0
+        else:
+            nwm_conf, start_real, end_real, ensemble_member = create_conf_nwm(args)
+        geo_base = args.geopackage.split("/")[-1]
+        gpkg = Path(args.docker_mount, "datastream-resources", "config", geo_base)
+        ncat, has_weights = gpkg_catchments(
+            gpkg if gpkg.exists() else args.geopackage
+        )
+        # same core counts the tools use: forcingprocessor honors nprocs, preprocessor's dask takes all
+        processor = choose_forcing_processor(
+            args.forcing_processor,
+            args.forcing_source,
+            args.s3_bucket,
+            n_hourly_steps(start_real, end_real),
+            ncat=ncat,
+            fp_cores=min(os.cpu_count(), args.nprocs),
+            pp_cores=os.cpu_count(),
+            fp_has_weights=has_weights,
+        )
+        print(f"Forcings will be generated with {processor}")
+        if processor == "preprocessor":
+            nwm_conf = {}
+            fp_conf = {}
+            pp_conf = create_conf_pp(args, start_real, end_real)
+        else:
+            fp_conf = create_conf_fp(args, start_real)
 
     conf["nwmurl"] = nwm_conf
     conf["forcingprocessor"] = fp_conf
+    conf["preprocessor"] = pp_conf
 
     if os.path.exists(args.docker_mount):
         data_dir = Path(args.docker_mount)
@@ -425,8 +591,12 @@ def create_confs(args):
     if not os.path.exists(datastream_meta_dir):
         os.system(f"mkdir -p {datastream_meta_dir}")
 
-    write_json(nwm_conf, datastream_meta_dir, "conf_nwmurl.json")
-    write_json(fp_conf, datastream_meta_dir, "conf_fp.json")
+    # the datastream script runs the preprocessor iff conf_pp.json exists
+    if pp_conf:
+        write_json(pp_conf, datastream_meta_dir, "conf_pp.json")
+    else:
+        write_json(nwm_conf, datastream_meta_dir, "conf_nwmurl.json")
+        write_json(fp_conf, datastream_meta_dir, "conf_fp.json")
     write_json(conf, datastream_meta_dir, "conf_datastream.json")
 
     config_class2envs(
@@ -519,6 +689,13 @@ if __name__ == "__main__":
         type=str,
         help="Option for source of forcings",
         default="NWM_V3",
+    )
+    parser.add_argument(
+        "--forcing_processor",
+        type=str,
+        choices=FORCING_PROCESSOR_OPTIONS,
+        help="Tool that builds ngen forcings; auto picks by forcing source, run length, domain size and cores",
+        default="auto",
     )
     parser.add_argument(
         "--subset_id_type", help="Set the subset ID type", default="", required=False

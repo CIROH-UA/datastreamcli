@@ -8,6 +8,7 @@ or run with cli args
   -s, --START_DATE          <YYYYMMDDHHMM or "DAILY">
   -e, --END_DATE            <YYYYMMDDHHMM>
   -C, --FORCING_SOURCE      <Forcing source option>
+  -P, --FORCING_PROCESSOR   <auto, forcingprocessor, or preprocessor>
   -d, --DATA_DIR            <Path to write to>
   -R, --REALIZATION         <Path to realization file>
   -g, --GEOPACKAGE          <Path to geopackage file>
@@ -35,7 +36,8 @@ or run with cli args
 |---------------------|------|--------------------|------|
 | START_DATE          | `-s` |Start simulation time (YYYYMMDDHHMM) or "DAILY" | :white_check_mark: | |
 | END_DATE            | `-e` |End simulation time  (YYYYMMDDHHMM) | :white_check_mark: |
-| FORCING_SOURCE | `-C` |Select the forcings data provider. Format is `NWM_$VERSION_$RUN_TYPE_$INIT_CYCLE_$MEMBER` Options include NWM_RETRO_V2, NWM_RETRO_V3, NWM_V3_SHORT_RANGE_00, NWM_V3_MEDIUM_RANGE_00_0, NWM_V3_ANALYSIS_ASSIM_16, NWM_V3_ANALYSIS_ASSIM_EXTEND, NOMADS, NOMADS_POSTPROCESSED | :white_check_mark: |
+| FORCING_SOURCE | `-C` |Select the forcings data provider. NWM sources use the format `NWM_$VERSION_$RUN_TYPE_$INIT_CYCLE_$MEMBER`. Options include NWM_RETRO_V2, NWM_RETRO_V3, NWM_V3_SHORT_RANGE_00, NWM_V3_MEDIUM_RANGE_00_0, NWM_V3_ANALYSIS_ASSIM_16, NWM_V3_ANALYSIS_ASSIM_EXTEND, NOMADS, NOMADS_POSTPROCESSED, AORC. Not every source is available in both forcing tools; see [Forcing sources and tools](#forcing-sources-and-tools). | :white_check_mark: |
+| FORCING_PROCESSOR | `-P` |Tool that builds ngen forcings from gridded data. `forcingprocessor` is tuned for VPU-scale domains with few time steps. `preprocessor` ([NGIAB_data_preprocess](https://github.com/CIROH-UA/NGIAB_data_preprocess)) is better suited to small domains over long periods, and writes local output only. A source only one tool supports always uses that tool (see [Forcing sources and tools](#forcing-sources-and-tools)); asking for the other tool is an error. For sources both tools support, `auto` (default) estimates each tool's run time from the hourly step count, the geopackage's catchment count and `forcing-weights` layer, and the cores each tool gets (`NPROCS` for forcingprocessor, all host cores for the preprocessor), then picks the faster one. Roughly, the preprocessor wins on runs of 240+ hours over domains up to a few thousand catchments, and forcingprocessor wins on 24-hour runs and on VPU-scale domains. `auto` falls back to `forcingprocessor` if the geopackage can't be read. Ignored when `NGEN_FORCINGS` or `NWM_FORCINGS_DIR` is given. `-P preprocessor` and `-C AORC` need a datastream image newer than 2.0.0; with older images datastreamcli always uses forcingprocessor. | |
 | DATA_DIR           | `-d` |Absolute local path to construct the datastream run. | :white_check_mark: |
 | REALIZATION         | `-R` |Path to NextGen realization file | Required here or file exists in `RESOURCE_DIR/config` |
 | GEOPACKAGE          | `-g` | Path to hydrofabric, can be s3URI, URL, or local file. Generate file with [hfsubset](https://github.com/lynker-spatial/hfsubsetCLI) or use SUBSET args. | Required here or file exists in `RESOURCE_DIR/config` |
@@ -68,6 +70,20 @@ or run with cli args
 5:"/ngen/ngen/extern/lstm/trained_neuralhydrology_models/nh_AORC_hourly_slope_elev_precip_temp_seq999_seed101_2801_191806/config.yml"
 ```
 
+### Forcing sources and tools
+
+Which tool can build forcings from each `FORCING_SOURCE`:
+
+| FORCING_SOURCE | forcingprocessor | preprocessor | Notes |
+|---|---|---|---|
+| NWM_RETRO_V3 | :white_check_mark: | :white_check_mark: | `auto` picks the faster tool |
+| NWM_RETRO_V2 | :white_check_mark: | | |
+| NWM_V3_* operational (short range, medium range, analysis and assimilation) | :white_check_mark: | | |
+| NOMADS, NOMADS_POSTPROCESSED | :white_check_mark: | | |
+| AORC | | :white_check_mark: | AORC v1.1 1 km (`s3://noaa-nws-aorc-v1-1-1km`), 1979 onward. Needs explicit `-s`/`-e` (no `DAILY`) and local output (no `-S`). |
+
+The preprocessor writes local output only, so `-S` (S3 output) always uses forcingprocessor.
+
 ### Note for supplying file(s) paths
 DataStreamCLI is designed to pick up files or folder whether they are local, public, or in AWS s3 object storage.
 
@@ -94,5 +110,6 @@ In addition to the run options documented in the table above, the following envi
 | NGIAB_TAG | Sets the NextGen In A Box Docker container tag |
 | DS_TAG | Sets the datastream Docker container tag |
 | FP_TAG | Sets the forcing processor Docker container tag |
+| PP_TAG | Sets the preprocessor (`awiciroh/preprocessor`) Docker container tag |
 | SKIP_VALIDATION | Set to "True" to bypass DataStreamCLI's built-in input directory validation. |
 | SAVE_NGENRUN | Set to "True" to tar the `ngen-run` directory and upload `ngen-run.tar.gz` to S3 (requires `S3_BUCKET`). Defaults to "False". |

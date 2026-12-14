@@ -120,6 +120,7 @@ usage() {
     echo "  -s, --START_DATE          <YYYYMMDDHHMM or \"DAILY\"> "
     echo "  -e, --END_DATE            <YYYYMMDDHHMM> "
     echo "  -C, --FORCING_SOURCE      <Forcing source option> "
+    echo "  -P, --FORCING_PROCESSOR   <auto, forcingprocessor, or preprocessor> "
     echo "  -d, --DATA_DIR            <Path to write to> "
     echo "  -R, --REALIZATION         <Path to realization file> "
     echo "  -g, --GEOPACKAGE          <Path to geopackage file> "
@@ -147,6 +148,7 @@ CONF_FILE=""
 START_DATE=""
 END_DATE=""
 FORCING_SOURCE="NWM_RETRO_V3"
+FORCING_PROCESSOR="auto"
 DOMAIN_NAME=""
 GEOPACKAGE=""
 SUBSET_ID=""
@@ -173,6 +175,7 @@ LSTM_ENS_MEMBERS=0
 
 DS_HASH="N/A"
 FP_HASH="N/A"
+PP_HASH="N/A"
 NGIAB_HASH="N/A"
 MERK_HASH="N/A"
 STREAM_HASH="sha256:"$(sha256sum $SCRIPT_DIR"/datastream" | awk '{ print $1 }')
@@ -181,15 +184,17 @@ VERSIONS_FILE=$PACKAGE_DIR/versions.yml
 VERSIONS_INTEGRATIONS_FILE=$PACKAGE_DIR/versions_integrations.yml
 DS_TAG=${DS_TAG:-$(sed -n 's/^datastream: *"\([^"]*\)".*/\1/p' "$VERSIONS_FILE")}
 FP_TAG=${FP_TAG:-$(sed -n 's/^forcingprocessor: *"\([^"]*\)".*/\1/p' "$VERSIONS_INTEGRATIONS_FILE")}
+PP_TAG=${PP_TAG:-$(sed -n 's/^preprocessor: *"\([^"]*\)".*/\1/p' "$VERSIONS_INTEGRATIONS_FILE")}
 NGIAB_TAG=${NGIAB_TAG:-$(sed -n 's/^ciroh-ngen-image: *"\([^"]*\)".*/\1/p' "$VERSIONS_INTEGRATIONS_FILE")}
 TEEHR_TAG=${TEEHR_TAG:-$(sed -n 's/^ngiab-teehr: *"\([^"]*\)".*/\1/p' "$VERSIONS_INTEGRATIONS_FILE")}
 echo "Image Tags:"
 echo "  DS_TAG:     $DS_TAG"
 echo "  FP_TAG:     $FP_TAG"
+echo "  PP_TAG:     $PP_TAG"
 echo "  NGIAB_TAG:  $NGIAB_TAG"
 echo "  TEEHR_TAG:  $TEEHR_TAG"
 
-FORCING_SOURCE_OPTIONS=("NWM_RETRO_V2" "NWM_RETRO_V3" "NWM_OPERATIONAL_V3" "NOMADS_OPERATIONAL")
+FORCING_SOURCE_OPTIONS=("NWM_RETRO_V2" "NWM_RETRO_V3" "NWM_OPERATIONAL_V3" "NOMADS_OPERATIONAL" "AORC")
 if is_in_list "$FORCING_SOURCE" "${FORCING_SOURCE_OPTIONS[@]}"; then
   :
 else
@@ -211,6 +216,7 @@ while [ "$#" -gt 0 ]; do
         -s|--START_DATE) START_DATE="$2"; shift 2;;
         -e|--END_DATE) END_DATE="$2"; shift 2;;
         -C|--FORCING_SOURCE) FORCING_SOURCE="$2"; shift 2;;
+        -P|--FORCING_PROCESSOR) FORCING_PROCESSOR="$2"; shift 2;;
         -D|--DOMAIN_NAME) DOMAIN_NAME="$2"; shift 2;;
         -g|--GEOPACKAGE) GEOPACKAGE="$2"; shift 2;;
         -I|--SUBSET_ID) SUBSET_ID="$2"; shift 2;;
@@ -265,6 +271,19 @@ case "$DS_TAG" in
         DS_TROUTE=1
         echo "WARNING: DS_TAG \"$DS_TAG\" is not a version number. Unversioned tags cannot be checked against DataStreamCLI's internal tooling and may be incompatible with it.";;
 esac
+FORCING_PROCESSOR_OPTIONS=("auto" "forcingprocessor" "preprocessor")
+if ! is_in_list "$FORCING_PROCESSOR" "${FORCING_PROCESSOR_OPTIONS[@]}"; then
+    echo "ERROR: FORCING_PROCESSOR \"$FORCING_PROCESSOR\" not among options: ${FORCING_PROCESSOR_OPTIONS[*]}" >&2
+    exit 1
+fi
+# ask the image itself, since tags like latest don't say whether it has --forcing_processor; older images always use forcingprocessor
+FORCING_PROCESSOR_ARGS=()
+if docker run --rm "awiciroh/datastream:$DS_TAG" grep -q -- "--forcing_processor" /datastreamcli/src/datastreamcli/configure_datastream.py; then
+    FORCING_PROCESSOR_ARGS=(--forcing_processor "$FORCING_PROCESSOR")
+elif [ "$FORCING_PROCESSOR" = "preprocessor" ] || [ "$FORCING_SOURCE" = "AORC" ]; then
+    echo "ERROR: FORCING_PROCESSOR=preprocessor and FORCING_SOURCE=AORC need a datastream image with --forcing_processor (DS_TAG $DS_TAG has none)." >&2
+    exit 1
+fi
 if [ -z "$TROUTE_RESTART" ] && [ -n "$TROUTE_CROSSWALK" ]; then
     echo "WARNING: -w/--TROUTE_CROSSWALK was given without -t/--TROUTE_RESTART, ignoring it"
     TROUTE_CROSSWALK=""
@@ -503,11 +522,12 @@ CONFIGURER=$DOCKER_PY"configure_datastream.py"
 set_troute_args --troute_restart "$TROUTE_RESTART" --troute_crosswalk "$TROUTE_CROSSWALK"
 log_n_run_steps docker run --rm -v "$DATA_DIR":"$DOCKER_MOUNT" -u $(id -u):$(id -g) \
     $DOCKER_TAG \
-    python3 $CONFIGURER "${TROUTE_ARGS[@]}" \
+    python3 $CONFIGURER "${TROUTE_ARGS[@]}" "${FORCING_PROCESSOR_ARGS[@]}" \
     --docker_mount $DOCKER_MOUNT --start_date "$START_DATE" --end_date "$END_DATE" --data_dir "$DATA_DIR" --forcings "$NGEN_FORCINGS" --forcing_source "$FORCING_SOURCE" --resource_path "$RESOURCE_DIR" --geopackage "$GEOPACKAGE_RESOURCES" --subset_id_type "$SUBSET_ID_TYPE" --subset_id "$SUBSET_ID" --hydrofabric_version "$HYDROFABRIC_VERSION" --nprocs "$NPROCS" --domain_name "$DOMAIN_NAME" --host_os "$HOST_OS" --realization "${DOCKER_MOUNT}/ngen-run/config/realization.json" --realization_provided "$REALIZATION" --ngen_bmi_confs "$NGEN_BMI_CONFS" --geopackage_provided "$GEOPACKAGE"
 DS_HASH=$(docker inspect --format='{{json .Id}}' $(docker image ls $DOCKER_TAG --format "{{.ID}}") | tr -d '"')
 DATASTREAM_ENV="${DATASTREAM_META%/}/datastream.env"
 echo "FP_TAG=$FP_TAG" >> $DATASTREAM_ENV
+echo "PP_TAG=$PP_TAG" >> $DATASTREAM_ENV
 echo "DS_TAG=$DS_TAG" >> $DATASTREAM_ENV
 echo "NGIAB_TAG=$NGIAB_TAG" >> $DATASTREAM_ENV
 log_time "DATASTREAMCONFGEN_END"
@@ -536,8 +556,33 @@ fi
 
 log_time "NGENCONFGEN_END"
 
+CONF_PP="${DATASTREAM_META%/}/conf_pp.json"
 if [ ! -z $NGEN_FORCINGS ]; then
     FORCINGS_BASE=$(basename $NGEN_FORCINGS)
+elif [ -f "$CONF_PP" ]; then
+    log_time "PREPROCESSOR_START"
+    DOCKER_TAG="awiciroh/preprocessor:$PP_TAG"
+    PP_SCRIPT="/datastreamcli/preprocessor_forcings.py"
+    # image is amd64-only; arm hosts need emulation
+    # zonal stats stage whole time chunks in /dev/shm; docker's 64 MB default SIGBUSes (exit 135)
+    PP_SHM=$(docker info --format '{{.MemTotal}}')
+    PP_CMD=(docker run --rm --platform linux/amd64 --shm-size "$PP_SHM" -v "$DATA_DIR":"$DOCKER_MOUNT" \
+        -v "$PACKAGE_DIR/src/datastreamcli/preprocessor_forcings.py":"$PP_SCRIPT":ro \
+        -u $(id -u):$(id -g) -e HOME=/tmp \
+        -w "$DOCKER_RESOURCES" $DOCKER_TAG \
+        python3 "$PP_SCRIPT" "$DOCKER_META/conf_pp.json")
+    echo "Creating forcing files with the preprocessor"
+    if [ "$DRYRUN" == "True" ]; then
+        echo "DRYRUN - PREPROCESSOR SKIPPED"
+        echo "COMMAND: ${PP_CMD[*]}"
+    else
+        log_n_run_steps "${PP_CMD[@]}"
+        PP_HASH=$(docker inspect --format='{{json .Id}}' $(docker image ls $DOCKER_TAG --format "{{.ID}}") | tr -d '"')
+        FORCINGS_BASE="${GEO_BASE%.gpkg}_forcings.nc"
+        mkdir -p $DATASTREAM_RESOURCES_NGENFORCINGS
+        cp "$NGENRUN_FORCINGS/$FORCINGS_BASE" $DATASTREAM_RESOURCES_NGENFORCINGS
+    fi
+    log_time "PREPROCESSOR_END"
 else
     log_time "FORCINGPROCESSOR_START"
     echo "Creating nwm filenames file"
@@ -730,6 +775,7 @@ fi
 echo "sha256 hashes:"
 echo "DATASTREAM DOCKER       " $DS_HASH
 echo "FORCINGPROCESSOR DOCKER " $FP_HASH
+echo "PREPROCESSOR DOCKER     " $PP_HASH
 echo "NGIAB DOCKER            " $NGIAB_HASH
 echo "MERKDIR DOCKER          " $MERK_HASH
 echo "TEEHR DOCKER            " $TEEHR_HASH
@@ -738,6 +784,7 @@ echo "STREAM SCRIPT           " $STREAM_HASH
 HASHES=$DATASTREAM_META/docker_hashes.txt
 echo "DATASTREAM DOCKER: $DS_HASH" >> $HASHES
 echo "FORCINGPROCESSOR DOCKER: $FP_HASH" >> $HASHES
+echo "PREPROCESSOR DOCKER: $PP_HASH" >> $HASHES
 echo "NGIAB DOCKER: $NGIAB_HASH" >> $HASHES
 echo "MERKDIR DOCKER: $MERK_HASH" >> $HASHES
 echo "TEEHR DOCKER: $TEEHR_HASH" >> $HASHES

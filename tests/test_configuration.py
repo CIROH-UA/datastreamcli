@@ -1,8 +1,8 @@
 import pytest, json
 from datetime import datetime, timezone, timedelta
-from datastreamcli.configure_datastream import create_confs
+from datastreamcli.configure_datastream import create_confs, choose_forcing_processor
 from pathlib import Path
-import shutil
+import shutil, copy, sqlite3
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DATA_DIR = SCRIPT_DIR / "data"
@@ -16,6 +16,7 @@ REALIZATION_META_USER = METADATA_DIR / "realization_user.json"
 REALIZATION_META_DS = METADATA_DIR / "realization_datastream.json"
 CONF_NWM = METADATA_DIR / "conf_nwmurl.json"
 CONF_FP = METADATA_DIR / "conf_fp.json"
+CONF_PP = METADATA_DIR / "conf_pp.json"
 CONF_DATASTREAM = METADATA_DIR / "conf_datastream.json"
 
 
@@ -46,6 +47,7 @@ class Inputs:
         s3_bucket="",
         s3_prefix="",
         ngen_bmi_confs="",
+        forcing_processor="auto",
     ):
         self.docker_mount = docker_mount
         self.start_date = start_date
@@ -71,6 +73,7 @@ class Inputs:
         self.s3_bucket = s3_bucket
         self.s3_prefix = s3_prefix
         self.ngen_bmi_confs = ngen_bmi_confs
+        self.forcing_processor = forcing_processor
 
 
 inputs = Inputs(
@@ -99,6 +102,16 @@ inputs = Inputs(
     s3_prefix="",
     ngen_bmi_confs="",
 )
+
+# tests below mutate `inputs`; keep a pristine copy
+BASE_INPUTS = copy.deepcopy(inputs)
+
+
+def fresh_inputs(**overrides):
+    args = copy.deepcopy(BASE_INPUTS)
+    for key, value in overrides.items():
+        setattr(args, key, value)
+    return args
 
 
 @pytest.fixture(autouse=True)
@@ -502,3 +515,183 @@ def test_conf_routing_restart():
         data["forcing"]["routelink_file"]
         == "s3://ciroh-community-ngen-datastream/resources/v2.2_hydrofabric/troute_restart/RouteLink_CONUS.nc"
     )
+
+
+def make_gpkg(ncat, weights=True):
+    # just enough geopackage for the auto selector to count divides
+    path = DATA_DIR / "palisade.gpkg"
+    with sqlite3.connect(path) as con:
+        con.execute("create table divides (divide_id text)")
+        con.executemany(
+            "insert into divides values (?)", [(f"cat-{i}",) for i in range(ncat)]
+        )
+        if weights:
+            con.execute('create table "forcing-weights" (divide_id text)')
+    con.close()
+
+
+@pytest.fixture
+def cores8(monkeypatch):
+    monkeypatch.setattr("datastreamcli.configure_datastream.os.cpu_count", lambda: 8)
+
+
+def test_conf_auto_short_retro_uses_forcingprocessor(cores8):
+    make_gpkg(2810)
+    create_confs(fresh_inputs(nprocs=8))
+    check_paths()
+    assert not CONF_PP.exists()
+
+
+def test_conf_auto_long_retro_uses_preprocessor(cores8):
+    make_gpkg(2810)
+    create_confs(
+        fresh_inputs(start_date="202406100000", end_date="202406192300", nprocs=8)
+    )
+    assert CONF_PP.exists()
+    assert not CONF_FP.exists()
+    assert not CONF_NWM.exists()
+
+    with open(CONF_PP, "r") as fp:
+        data = json.load(fp)
+    assert data["gpkg_file"] == "/mounted_dir/datastream-resources/config/palisade.gpkg"
+    assert data["start_time"] == "2024-06-10 00:00:00"
+    assert data["end_time"] == "2024-06-19 23:00:00"
+    assert data["source"] == "nwm"
+    assert data["output_file"] == "/mounted_dir/ngen-run/forcings/palisade_forcings.nc"
+
+    with open(REALIZATION_RUN, "r") as fp:
+        data = json.load(fp)
+    assert data["global"]["forcing"]["provider"] == "NetCDF"
+    assert data["global"]["forcing"]["path"] == "./forcings"
+    assert data["time"]["end_time"] == "2024-06-19 23:00:00"
+
+    with open(CONF_DATASTREAM, "r") as fp:
+        data = json.load(fp)
+    assert data["globals"]["forcing_processor"] == "auto"
+    assert data["preprocessor"]["source"] == "nwm"
+
+
+def test_conf_auto_vpu_long_retro_uses_forcingprocessor(cores8):
+    make_gpkg(11204)
+    create_confs(
+        fresh_inputs(start_date="202006200000", end_date="202009172300", nprocs=8)
+    )
+    assert CONF_FP.exists()
+    assert not CONF_PP.exists()
+
+
+def test_conf_auto_vpu_without_weights_uses_preprocessor(cores8):
+    # forcingprocessor would spend ~130 s computing weights for 11204 catchments
+    make_gpkg(11204, weights=False)
+    create_confs(fresh_inputs(nprocs=8))
+    assert CONF_PP.exists()
+    assert not CONF_FP.exists()
+
+
+def test_conf_auto_unreadable_gpkg_uses_forcingprocessor(cores8):
+    create_confs(
+        fresh_inputs(start_date="202406100000", end_date="202406192300", nprocs=8)
+    )
+    assert CONF_FP.exists()
+    assert not CONF_PP.exists()
+
+
+# measured winners from the #115 benchmark: (catchments, hourly steps, vCPU, faster tool)
+# forcingprocessor times exclude weight calc; VPU_09 x 240 h on 16 vCPU tied and is omitted
+BENCHMARK_WINNERS = [
+    (ncat, nts, cores, winner)
+    for ncat, nts, winners in [
+        (50, 24, "FFF"),
+        (50, 240, "PPP"),
+        (50, 2160, "PPP"),
+        (2810, 24, "FFF"),
+        (2810, 240, "PPP"),
+        (2810, 2160, "PPP"),
+        (11204, 24, "FFF"),
+        (11204, 240, "F-P"),
+        (11204, 2160, "FFF"),
+    ]
+    for cores, winner in zip((32, 16, 8), winners)
+    if winner != "-"
+]
+
+
+@pytest.mark.parametrize("ncat,nts,cores,winner", BENCHMARK_WINNERS)
+def test_auto_matches_benchmark(ncat, nts, cores, winner):
+    expected = {"F": "forcingprocessor", "P": "preprocessor"}[winner]
+    assert (
+        choose_forcing_processor(
+            "auto", "NWM_RETRO_V3", "", nts, ncat, fp_cores=cores, pp_cores=cores
+        )
+        == expected
+    )
+
+
+def test_conf_forced_forcingprocessor_long_retro():
+    create_confs(
+        fresh_inputs(
+            start_date="202406100000",
+            end_date="202407100000",
+            forcing_processor="forcingprocessor",
+        )
+    )
+    check_paths()
+    assert not CONF_PP.exists()
+
+
+def test_conf_forced_preprocessor_short_retro():
+    create_confs(fresh_inputs(forcing_processor="preprocessor"))
+    assert CONF_PP.exists()
+    assert not CONF_FP.exists()
+
+
+def test_conf_auto_long_operational_uses_forcingprocessor():
+    create_confs(
+        fresh_inputs(
+            start_date="202406100000",
+            end_date="202407100000",
+            forcing_source="NOMADS_OPERATIONAL",
+        )
+    )
+    assert CONF_FP.exists()
+    assert not CONF_PP.exists()
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"forcing_source": "NWM_V3"},
+        {"forcing_source": "NWM_RETRO_V2"},
+        {"forcing_source": "NWM_RETRO_V3_CHRTOUT_SHORT_RANGE_00"},
+        {"s3_bucket": "some-bucket", "s3_prefix": "prefix"},
+        {"forcings": "test_file.nc"},
+    ],
+)
+def test_conf_forced_preprocessor_unsupported(overrides):
+    with pytest.raises(ValueError):
+        create_confs(fresh_inputs(forcing_processor="preprocessor", **overrides))
+
+
+def test_conf_auto_aorc_uses_preprocessor():
+    make_gpkg(11204)
+    create_confs(fresh_inputs(forcing_source="AORC"))
+    assert CONF_PP.exists()
+    assert not CONF_FP.exists()
+    assert not CONF_NWM.exists()
+    with open(CONF_PP, "r") as fp:
+        data = json.load(fp)
+    assert data["source"] == "aorc"
+    assert data["start_time"] == "2024-06-10 00:00:00"
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"forcing_processor": "forcingprocessor"},
+        {"s3_bucket": "some-bucket", "s3_prefix": "prefix"},
+        {"start_date": "DAILY", "end_date": ""},
+    ],
+)
+def test_conf_aorc_unsupported(overrides):
+    with pytest.raises(ValueError):
+        create_confs(fresh_inputs(forcing_source="AORC", **overrides))
