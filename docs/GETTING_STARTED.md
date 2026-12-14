@@ -88,7 +88,7 @@ You run the tool with the [`scripts/datastream`](../scripts/datastream) shell sc
 |------|-----------|-----------------|
 | `-s` | `--START_DATE` | Start of the simulation, `YYYYMMDDHHMM` (UTC) or `DAILY`. |
 | `-e` | `--END_DATE` | End of the simulation, `YYYYMMDDHHMM` (UTC). Required unless `START_DATE` is `DAILY`. |
-| `-C` | `--FORCING_SOURCE` | Where the forcings come from (which NWM product). Defaults to `NWM_RETRO_V3`. |
+| `-C` | `--FORCING_SOURCE` | Where the forcings come from (an NWM product, or `AORC`). Defaults to `NWM_RETRO_V3`. Some sources are only available in one forcing tool; see [Forcing sources and tools](DATASTREAM_OPTIONS.md#forcing-sources-and-tools). |
 | `-d` | `--DATA_DIR` | Absolute local path where the run is built. Must not already exist. |
 | `-g` | `--GEOPACKAGE` | Hydrofabric file defining the spatial domain. *(Or supply it via a resource directory.)* |
 | `-R` | `--REALIZATION` | The NextGen realization file — the scientific configuration. *(Or supply it via a resource directory.)* |
@@ -365,7 +365,7 @@ curl -sL -o repro.env \
   -d $(pwd)/data/nrds_repro_20260722
 ```
 
-- **`-c $(pwd)/repro.env`** — source all run options from this file. Because the file also sets `DS_TAG`, `FP_TAG`, and `NGIAB_TAG`, you get the same container versions the NRDS used at the time, without setting them yourself.
+- **`-c $(pwd)/repro.env`** — source all run options from this file. Because the file also sets `DS_TAG`, `FP_TAG`, `PP_TAG`, and `NGIAB_TAG`, you get the same container versions the NRDS used at the time, without setting them yourself.
 - **`-d $(pwd)/data/nrds_repro_20260722`** — a fresh local output directory for the reproduction (it must not already exist, per the rules in [Before you begin](#before-you-begin)).
 
 > **The date above is just an example.** NRDS keeps operational forcings for only ~30 days, so if the run you pick has been purged (you'll see a 404 fetching `NGEN_FORCINGS` during the run), grab a more recent one — browse published runs at [datastream.ciroh.org](https://datastream.ciroh.org), or list the `outputs/cfe_nom/v2.2_hydrofabric/` prefix for a recent `ngen.<date>`.
@@ -433,6 +433,7 @@ DataStreamCLI orchestrates several Docker containers. You normally don't manage 
 |----------|-----------|---------------------|
 | `DS_TAG` | `awiciroh/datastream` (config generation, validation, conversions) | `1.7.1` |
 | `FP_TAG` | `awiciroh/forcingprocessor` (forcings) | `2.2.1` |
+| `PP_TAG` | `awiciroh/preprocessor` (forcings, NGIAB_data_preprocess) | `latest` |
 | `NGIAB_TAG` | `awiciroh/ciroh-ngen-image` (the NextGen engine, NGIAB) | `v1.8.0` |
 
 ```bash
