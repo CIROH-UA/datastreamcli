@@ -8,7 +8,9 @@ on:
       - '.github/workflows/test_datastream_options.yaml'
       - 'scripts/datastream'
       - 'src/datastreamcli/run_validator.py'
+      - 'src/datastreamcli/preprocessor_forcings.py'
       - 'versions.yml'
+      - 'versions_integrations.yml'
       - 'docker/Dockerfile.datastream-deps'
   pull_request:
     branches: [main]
@@ -16,7 +18,9 @@ on:
       - '.github/workflows/test_datastream_options.yaml'
       - 'scripts/datastream'
       - 'src/datastreamcli/run_validator.py'
+      - 'src/datastreamcli/preprocessor_forcings.py'
       - 'versions.yml'
+      - 'versions_integrations.yml'
       - 'docker/Dockerfile.datastream-deps'
 
 permissions:
@@ -178,10 +182,11 @@ jobs:
           # Test with the local `latest` container that is built in previous step
           export DS_TAG=latest
 
-          # Test 1: Base test
+          # Test 1: Base test, small domain so forcings come from the preprocessor
           echo "=== Test 1: Base test ==="
           rm -rf "$WS/data/datastream_test"
-          ./scripts/datastream -s 202006200100 -e 202006200200 -C NWM_RETRO_V3 -d "$WS/data/datastream_test" -g "$WS/$GPKG_TEST" -R "$WS/configs/ngen/$REALIZATION_MODELS"
+          ./scripts/datastream -s 202006200100 -e 202006200200 -C NWM_RETRO_V3 -P preprocessor -d "$WS/data/datastream_test" -g "$WS/$GPKG_TEST" -R "$WS/configs/ngen/$REALIZATION_MODELS"
+          [ -f "$WS/data/datastream_test/datastream-metadata/conf_pp.json" ] || { echo "Test 1 did not use the preprocessor"; exit 1; }
 
           # Test 1a: Validation without t-route restart/crosswalk
           echo "=== Test 1a: Validation without t-route restart/crosswalk ==="
@@ -191,6 +196,14 @@ jobs:
             awiciroh/datastream:latest \
             python3 /datastreamcli/src/datastreamcli/run_validator.py \
             --data_dir /mounted_dir
+
+          # Test 1b: auto picks a forcing tool and produces forcings
+          echo "=== Test 1b: FORCING_PROCESSOR auto ==="
+          rm -rf "$WS/data/datastream_test_auto"
+          ./scripts/datastream -s 202006200100 -e 202006200200 -C NWM_RETRO_V3 -P auto -d "$WS/data/datastream_test_auto" -g "$WS/$GPKG_TEST" -R "$WS/configs/ngen/$REALIZATION_MODELS"
+          ls "$WS/data/datastream_test_auto/datastream-metadata/" | grep -E "^conf_(pp|fp)\.json$" || { echo "auto wrote no forcing tool config"; exit 1; }
+          [ -f "$WS/data/datastream_test_auto/ngen-run/forcings/$FORCINGS_FILE_TEST" ] || { echo "auto produced no forcings"; exit 1; }
+          rm -rf "$WS/data/datastream_test_auto"
 
           # Test 2: CONF_FILE
           echo "=== Test 2: CONF_FILE test ==="
@@ -251,7 +264,7 @@ jobs:
           echo "=== Test 10: SAVE_NGENRUN ==="
           rm -rf "$WS/data/datastream_test"
           SAVE_NGENRUN_PREFIX="test/cicd/datastream/save_ngenrun/${{ github.run_id }}"
-          SAVE_NGENRUN=True ./scripts/datastream -s 202006200100 -e 202006200200 -C NWM_RETRO_V3 -d "$WS/data/datastream_test" -g "$WS/$GPKG_TEST" -R "$WS/configs/ngen/$REALIZATION_MODELS" -S ciroh-community-ngen-datastream -o "$SAVE_NGENRUN_PREFIX"
+          SAVE_NGENRUN=True ./scripts/datastream -s 202006200100 -e 202006200200 -C NWM_RETRO_V3 -d "$WS/data/datastream_test" -g "$WS/$GPKG_TEST" -R "$WS/configs/ngen/$REALIZATION_MODELS" -P forcingprocessor -S ciroh-community-ngen-datastream -o "$SAVE_NGENRUN_PREFIX"
           NGENRUN_TAR="$WS/data/datastream_test/ngen-run.tar.gz"
           if [ ! -f "$NGENRUN_TAR" ]; then
             echo "Missing ngen-run tarball: $NGENRUN_TAR"

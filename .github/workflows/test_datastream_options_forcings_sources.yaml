@@ -88,7 +88,7 @@ jobs:
           # Test 1: Base test with NWM_RETRO_V3
           echo "=== Test 1: Base test NWM_RETRO_V3 ==="
           rm -rf "$WS/data/datastream_test"
-          ./scripts/datastream -s 202006200100 -e 202006200200 -C NWM_RETRO_V3 -d "$WS/data/datastream_test" -g "$WS/$GPKG" -R "$REALIZATION"
+          ./scripts/datastream -s 202006200100 -e 202006200200 -C NWM_RETRO_V3 -P preprocessor -d "$WS/data/datastream_test" -g "$WS/$GPKG" -R "$REALIZATION"
           
           # Cache resources
           echo "=== Caching resources ==="
@@ -102,7 +102,13 @@ jobs:
           echo "=== Test 2: Forcings sources NWM_RETRO_V2 ==="
           rm -rf "$WS/data/datastream_test"
           ./scripts/datastream -r ./data/cache/datastream-resources-no-forcings -s 201906200100 -e 201906200200 -C NWM_RETRO_V2 -d "$WS/data/datastream_test"
-          
+
+          # Test 2a: AORC, a preprocessor-only source
+          echo "=== Test 2a: Forcings sources AORC ==="
+          rm -rf "$WS/data/datastream_test"
+          ./scripts/datastream -r ./data/cache/datastream-resources-no-forcings -s 202006200100 -e 202006200200 -C AORC -d "$WS/data/datastream_test"
+          grep -q '"source": "aorc"' "$WS/data/datastream_test/datastream-metadata/conf_pp.json" || { echo "Test 2a did not use the preprocessor with AORC"; exit 1; }
+
           # Test 3: NOMADS
           echo "=== Test 3: Forcings sources NOMADS ==="
           rm -rf "$WS/data/datastream_test"
