@@ -365,7 +365,7 @@ curl -sL -o repro.env \
   -d $(pwd)/data/nrds_repro_20260722
 ```
 
-- **`-c $(pwd)/repro.env`** — source all run options from this file. Because the file also sets `DS_TAG`, `FP_TAG`, and `NGIAB_TAG`, you get the same container versions the NRDS used at the time, without setting them yourself.
+- **`-c $(pwd)/repro.env`** — source all run options from this file. Because the file also sets `DS_TAG`, `FP_TAG`, and `NGIAB_TAG`, you get the same container versions the NRDS used at the time, without setting them yourself. If its `DS_TAG` is older than 2.0.0, run the `scripts/datastream` from that release (see [Reproducing older NRDS data](#docker-image-versions-and-environment-variables)).
 - **`-d $(pwd)/data/nrds_repro_20260722`** — a fresh local output directory for the reproduction (it must not already exist, per the rules in [Before you begin](#before-you-begin)).
 
 > **The date above is just an example.** NRDS keeps operational forcings for only ~30 days, so if the run you pick has been purged (you'll see a 404 fetching `NGEN_FORCINGS` during the run), grab a more recent one — browse published runs at [datastream.ciroh.org](https://datastream.ciroh.org), or list the `outputs/cfe_nom/v2.2_hydrofabric/` prefix for a recent `ngen.<date>`.
@@ -431,18 +431,18 @@ DataStreamCLI orchestrates several Docker containers. You normally don't manage 
 
 | Variable | Container | Example Version |
 |----------|-----------|---------------------|
-| `DS_TAG` | `awiciroh/datastream` (config generation, validation, conversions) | `1.7.1` |
-| `FP_TAG` | `awiciroh/forcingprocessor` (forcings) | `2.2.1` |
-| `NGIAB_TAG` | `awiciroh/ciroh-ngen-image` (the NextGen engine, NGIAB) | `v1.8.0` |
+| `DS_TAG` | `awiciroh/datastream` (config generation, validation, conversions) | `2.0.0` |
+| `FP_TAG` | `awiciroh/forcingprocessor` (forcings) | `2.3.2` |
+| `NGIAB_TAG` | `awiciroh/ciroh-ngen-image` (the NextGen engine, NGIAB) | `v2.0.0` |
 
 ```bash
-export DS_TAG=1.7.0
-export FP_TAG=2.2.0
-export NGIAB_TAG=v1.7.0
+export DS_TAG=2.0.0
+export FP_TAG=2.3.2
+export NGIAB_TAG=v2.0.0
 ./scripts/datastream …
 ```
 
-**Reproducing older NRDS data.** DataStreamCLI is tested to keep the current script working against the container combinations the NRDS has actually deployed. As of this writing those combinations are:
+**Reproducing older NRDS data.** The current script requires `DS_TAG` 2.0.0 or newer and exits with an error for older containers. To reproduce a run made with an older `DS_TAG`, check out the DataStreamCLI release matching that `DS_TAG` (e.g. `git checkout v1.7.1`) and run its `scripts/datastream`. The container combinations the NRDS deployed before 2.0.0 are:
 
 | `DS_TAG` | `FP_TAG` | `NGIAB_TAG` |
 |----------|----------|-------------|
@@ -453,7 +453,7 @@ export NGIAB_TAG=v1.7.0
 | `1.7.0` | `2.2.0` | `v1.7.0` |
 | `1.7.1` | `2.2.1` | `v1.8.0` |
 
-When you reproduce a run with its `datastream.env` ([Example 9b](#9b-reproduce-a-specific-past-nrds-run-exactly--c)), these tags come along automatically. To set them by hand, pick the row matching the deployment you're reproducing. (The current script passes newer options — like t-route restart files — to containers via environment variables specifically so older images ignore what they don't understand.)
+When you reproduce a run with its `datastream.env` ([Example 9b](#9b-reproduce-a-specific-past-nrds-run-exactly--c)), these tags come along automatically. To set them by hand, pick the row matching the deployment you're reproducing.
 
 **Behavior toggles.** Two more environment variables skip steps, handy when you've already validated inputs or supplied your own configs:
 

@@ -91,13 +91,7 @@ log_n_run_steps() {
 
 # Populate TROUTE_ARGS for a datastream container invocation.
 # usage: set_troute_args <restart_flag> <restart_val> <crosswalk_flag> <crosswalk_val>
-# Emits nothing for containers predating the t-route CLI args (#103), which
-# abort on unknown args. Otherwise emits both flags even when the values are
-# empty: datastream 1.7.0 declares them with no argparse default, so an omitted
-# flag arrives as None and run_validator.py dies in .find(None).
 set_troute_args() {
-    TROUTE_ARGS=()
-    [ "$DS_TROUTE" = 1 ] || return 0
     TROUTE_ARGS=("$1" "$2" "$3" "$4")
 }
 
@@ -257,21 +251,19 @@ else
     echo "No configuration file detected, using cli args"
 fi
 
-# The t-route restart/crosswalk CLI args only exist in datastream >= 1.7.0;
+# This script only drives datastream >= 2.0.0 containers
 case "$DS_TAG" in
     [0-9]*.[0-9]*.[0-9]*)
-        [ "$(printf '1.7.0\n%s\n' "$DS_TAG" | sort -V | head -1)" = "1.7.0" ] && DS_TROUTE=1 || DS_TROUTE=0;;
+        if [ "$(printf '2.0.0\n%s\n' "$DS_TAG" | sort -V | head -1)" != "2.0.0" ]; then
+            echo "ERROR: this script requires datastream >= 2.0.0 (DS_TAG is $DS_TAG). Run older containers with the scripts/datastream of their own release." >&2
+            exit 1
+        fi;;
     *)
-        DS_TROUTE=1
         echo "WARNING: DS_TAG \"$DS_TAG\" is not a version number. Unversioned tags cannot be checked against DataStreamCLI's internal tooling and may be incompatible with it.";;
 esac
 if [ -z "$TROUTE_RESTART" ] && [ -n "$TROUTE_CROSSWALK" ]; then
     echo "WARNING: -w/--TROUTE_CROSSWALK was given without -t/--TROUTE_RESTART, ignoring it"
     TROUTE_CROSSWALK=""
-fi
-if [ "$DS_TROUTE" = 0 ] && [ -n "$TROUTE_RESTART" ]; then
-    echo "ERROR: t-route restarts require datastream >= 1.7.0 (DS_TAG is $DS_TAG). Set DS_TAG to a newer release, or drop -t/-w." >&2
-    exit 1
 fi
 
 if [ -e "$DATA_DIR" ]; then

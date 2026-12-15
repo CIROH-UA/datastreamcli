@@ -55,26 +55,28 @@ jobs:
 
           build_tag=""
           if [ -n "$DS_IN" ]; then
-            include="{\"ds\":\"$DS_IN\",\"ngiab\":\"$NG_IN\",\"troute\":\"unknown\"}"
+            # Mirrors the script's gate: numbered tags below 2.0.0 are rejected
+            expect=supported
+            if [[ "$DS_IN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] && [ "$(printf '2.0.0\n%s\n' "$DS_IN" | sort -V | head -1)" != "2.0.0" ]; then
+              expect=rejected
+            fi
+            include="{\"ds\":\"$DS_IN\",\"ngiab\":\"$NG_IN\",\"expect\":\"$expect\"}"
           else
-            # Pinned compatibility anchors bracketing the >= 1.7.0 t-route CLI
-            include='{"ds":"1.6.0","ngiab":"v1.7.0","troute":"unsupported"}'
-            include="$include,"'{"ds":"1.7.0","ngiab":"v1.7.0","troute":"supported"}'
+            # Pinned anchors: the last pre-2.0.0 NRDS release must be rejected, 2.0.0 must run
+            include='{"ds":"1.7.1","ngiab":"v1.8.0","expect":"rejected"}'
 
             ds=$(sed -n 's/^datastream: *"\([^"]*\)".*/\1/p' versions.yml)
             ng=$(sed -n 's/^ciroh-ngen-image: *"\([^"]*\)".*/\1/p' versions_integrations.yml)
             [ -n "$ds" ] && [ -n "$ng" ] || { echo "Could not read current versions" >&2; exit 1; }
 
-            case "$ds" in
-              1.6.0|1.7.0)
-                echo "Current release $ds is already covered by the pinned anchors" ;;
-              *)
-                include="$include,{\"ds\":\"$ds\",\"ngiab\":\"$ng\",\"troute\":\"supported\"}"
-                if ! docker manifest inspect "awiciroh/datastream:$ds" > /dev/null 2>&1; then
-                  echo "awiciroh/datastream:$ds is not on Docker Hub yet; building it from this checkout"
-                  build_tag="$ds"
-                fi ;;
-            esac
+            if [ "$ds" != "2.0.0" ]; then
+              include="$include,"'{"ds":"2.0.0","ngiab":"v2.0.0","expect":"supported"}'
+            fi
+            include="$include,{\"ds\":\"$ds\",\"ngiab\":\"$ng\",\"expect\":\"supported\"}"
+            if ! docker manifest inspect "awiciroh/datastream:$ds" > /dev/null 2>&1; then
+              echo "awiciroh/datastream:$ds is not on Docker Hub yet; building it from this checkout"
+              build_tag="$ds"
+            fi
           fi
 
           matrix="{\"include\":[$include]}"
@@ -167,23 +169,22 @@ jobs:
           [ -f "$AWI/config/$GPKG" ] || { echo "Tarball layout changed: $AWI/config/$GPKG missing"; exit 1; }
           echo "AWI=$AWI" >> "$GITHUB_ENV"
 
-      - name: Assert t-route restarts are rejected on pre-1.7.0 containers
-        if: matrix.troute == 'unsupported'
+      - name: Assert pre-2.0.0 containers are rejected
+        if: matrix.expect == 'rejected'
         run: |
           set -uo pipefail
           out=$(./scripts/datastream -s 201001010000 -e 201001020000 -C NWM_RETRO_V3 \
             -F "$AWI/forcings/by_catchment/forcings.nc" \
             -g "$AWI/config/$GPKG" \
             -R "https://ciroh-community-ngen-datastream.s3.amazonaws.com/realizations/realization_VPU_09.json" \
-            -t "https://example.invalid/restart.nc" \
-            -w "https://example.invalid/crosswalk.csv" \
             -d "${{ github.workspace }}/data/ds_gate_test" 2>&1) && rc=0 || rc=$?
           echo "$out"
-          [ "$rc" -ne 0 ] || { echo "Expected DS_TAG=$DS_TAG to reject -t/-w, but the run succeeded"; exit 1; }
-          echo "$out" | grep -q "t-route restarts require datastream >= 1.7.0" \
+          [ "$rc" -ne 0 ] || { echo "Expected DS_TAG=$DS_TAG to be rejected, but the run succeeded"; exit 1; }
+          echo "$out" | grep -q "this script requires datastream >= 2.0.0" \
             || { echo "Run failed, but not at the version gate"; exit 1; }
 
       - name: Test deployed combination
+        if: matrix.expect == 'supported'
         run: |
           set -euo pipefail
           DATA_DIR="${{ github.workspace }}/data/ds_bwc_test"
